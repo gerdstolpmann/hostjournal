@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""journal - a host journal: track registered files and commands of a Linux host.
+
+Everything lives in one git repository (default /var/lib/hostjournal):
+
+  files/<original path>   copies of the registered files
+  meta.json               the registered files with owner, group and mode
+  journal.jsonl           one entry per file change or command
+"""
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import getpass
+import grp
+import json
+import os
+import pwd
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+DEFAULT_DIR = "/var/lib/hostjournal"
+
+# The umask of the caller. The journal is written with 077, but editors and commands
+# started on behalf of the user must not inherit that.
+USER_UMASK = 0o022
+
+SHELL_INIT = r"""
+journal() {
+    local journal_status=$? journal_cmd
+    if [ "$1" = last ]; then
+        shift
+        journal_cmd=$(fc -ln -1)
+        if [ "$(id -u)" -eq 0 ]; then
+            command journal last --exit "$journal_status" --cmd "$journal_cmd" "$@"
+        else
+            sudo journal last --exit "$journal_status" --cmd "$journal_cmd" "$@"
+        fi
+    else
+        command journal "$@"
+    fi
+}
+""".strip()
+
+
+class Error(Exception):
+    pass
+
+
+def warn(msg):
+    print(f"journal: {msg}", file=sys.stderr)
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def current_user():
+    return os.environ.get("SUDO_USER") or getpass.getuser()
+
+
+def current_dir():
+    try:
+        return os.getcwd()
+    except FileNotFoundError:
+        return None
+
+
+def normalize(path):
+    """Absolute path with symlinks resolved, except for the last component."""
+    path = os.path.abspath(path)
+    parent, name = os.path.split(path)
+    if not name:
+        raise Error(f"not a file: {path}")
+    return os.path.join(os.path.realpath(parent), name)
+
+
+def owner_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def file_meta(path):
+    """Metadata of a regular file or symlink, or None if it does not exist."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    meta = {"owner": owner_name(st.st_uid), "group": group_name(st.st_gid)}
+    if stat.S_ISLNK(st.st_mode):
+        meta["type"] = "symlink"
+    elif stat.S_ISREG(st.st_mode):
+        meta["type"] = "file"
+        meta["mode"] = f"{stat.S_IMODE(st.st_mode):04o}"
+    else:
+        raise Error(f"not a regular file or symlink: {path}")
+    return meta
+
+
+def is_private(meta):
+    return meta["type"] == "file" and not int(meta["mode"], 8) & stat.S_IROTH
+
+
+def read_content(path, meta):
+    if meta["type"] == "symlink":
+        return os.fsencode(os.readlink(path))
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+class Journal:
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+        self.files = os.path.join(self.root, "files")
+        self.meta_path = os.path.join(self.root, "meta.json")
+        self.journal_path = os.path.join(self.root, "journal.jsonl")
+
+    # -- git ---------------------------------------------------------------
+
+    def git(self, *args, **kwargs):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # An SSH command is needed for pushing with a dedicated key.
+        if "GIT_SSH_COMMAND" in os.environ:
+            env["GIT_SSH_COMMAND"] = os.environ["GIT_SSH_COMMAND"]
+        user = current_user()
+        cmd = ["git", "-C", self.root,
+               "-c", f"user.name={user}",
+               "-c", f"user.email={user}@{os.uname().nodename}",
+               "-c", "commit.gpgSign=false",
+               "-c", "core.autocrlf=false"]
+        try:
+            return subprocess.run(cmd + list(args), env=env, **kwargs)
+        except FileNotFoundError:
+            raise Error("git is not installed")
+
+    def commit(self, subject):
+        # -f: neither a global gitignore nor a journaled .gitignore may hide files
+        for args in (["add", "-A", "-f", "."],
+                     ["commit", "-q", "--allow-empty", "-m", subject]):
+            res = self.git(*args, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace")
+            if res.returncode != 0:
+                raise Error("recorded, but git commit failed (the next commit "
+                            f"will include it):\n{res.stdout.strip()}")
+
+    # -- storage -----------------------------------------------------------
+
+    def init(self):
+        if os.path.exists(os.path.join(self.root, ".git")):
+            raise Error(f"already initialized: {self.root}")
+        os.makedirs(self.root, exist_ok=True)
+        if os.listdir(self.root):
+            raise Error(f"directory is not empty: {self.root}")
+        os.chmod(self.root, 0o700)
+        res = self.git("init", "-q", "-b", "main")
+        if res.returncode != 0:
+            raise Error("git init failed")
+        os.makedirs(self.files)
+        self.save_meta({})
+        self.save_entries([])
+        self.commit("Initialize host journal")
+
+    def check(self):
+        try:
+            found = os.path.exists(self.journal_path)
+            if found:
+                os.listdir(self.root)
+            elif os.path.isdir(self.root):
+                os.listdir(self.root)
+        except PermissionError:
+            raise Error(f"no access to {self.root} (try sudo)")
+        if not found:
+            raise Error(f"no journal in {self.root} (run 'journal init' first, "
+                        "or try sudo)")
+
+    @contextlib.contextmanager
+    def lock(self):
+        with open(os.path.join(self.root, ".git", "hostjournal.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def load_meta(self):
+        with open(self.meta_path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def save_meta(self, meta):
+        text = json.dumps(meta, indent=2, sort_keys=True) + "\n"
+        write_atomic(self.meta_path, text.encode())
+
+    def load_entries(self):
+        with open(self.journal_path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def save_entries(self, entries):
+        text = "".join(json.dumps(e) + "\n" for e in entries)
+        write_atomic(self.journal_path, text.encode())
+
+    def append(self, kind, why, **fields):
+        entries = self.load_entries()
+        entry = {"id": max((e["id"] for e in entries), default=0) + 1,
+                 "time": now(), "user": current_user(), "type": kind}
+        entry.update(fields)
+        entry["why"] = why
+        self.save_entries(entries + [entry])
+        return entry
+
+    def update(self, entry_id, **fields):
+        entries = self.load_entries()
+        for entry in entries:
+            if entry["id"] == entry_id:
+                entry.update(fields)
+                self.save_entries(entries)
+                return entry
+        raise Error(f"no entry #{entry_id}")
+
+    # -- files -------------------------------------------------------------
+
+    def copy_path(self, path):
+        return os.path.join(self.files, path.lstrip("/"))
+
+    def check_path(self, path):
+        if path == self.root or path.startswith(self.root + "/"):
+            raise Error(f"is part of the journal itself: {path}")
+        if ".git" in path.lower().split("/"):
+            raise Error(f"git cannot store paths containing .git: {path}")
+
+    def pending(self, path, old):
+        """Compare a registered file with its copy.
+
+        Returns (action, metadata, content); action is None if unchanged.
+        """
+        new = file_meta(path)
+        was_missing = old.get("missing", False)
+        if new is None:
+            return (None if was_missing else "deleted"), None, None
+        content = read_content(path, new)
+        if was_missing:
+            return "created", new, content
+        if new["type"] != old["type"]:
+            return "changed", new, content
+        if content != read_content(self.copy_path(path), old):
+            return "changed", new, content
+        if new != old:
+            return "metadata", new, content
+        return None, new, content
+
+    def store(self, path, new, content):
+        copy = self.copy_path(path)
+        if os.path.lexists(copy):
+            os.unlink(copy)
+        if new is None:
+            return
+        os.makedirs(os.path.dirname(copy), exist_ok=True)
+        if new["type"] == "symlink":
+            os.symlink(os.fsdecode(content), copy)
+        else:
+            with open(copy, "wb") as f:
+                f.write(content)
+
+    def record(self, path, action, new, content, why):
+        """Store the new state of a file, and add and commit an entry."""
+        meta = self.load_meta()
+        self.store(path, new, content)
+        meta[path] = new if new is not None else {"missing": True}
+        self.save_meta(meta)
+        entry = self.append("file", why, action=action, path=path)
+        self.commit(f"#{entry['id']} {action} {path}")
+        print_entry(entry)
+
+    def register(self, path, why, force):
+        """Start tracking an existing file. Returns False if declined."""
+        new = file_meta(path)
+        if new is None:
+            raise Error(f"no such file: {path}")
+        if is_private(new) and not force and not confirm_private(path, new):
+            warn(f"not recorded: {path}")
+            return False
+        if new["type"] == "symlink":
+            warn(f"{path} is a symlink; only the link is tracked, "
+                 f"not its target {os.path.realpath(path)}")
+        content = read_content(path, new)
+        with self.lock():
+            if path in self.load_meta():
+                raise Error(f"already registered: {path}")
+            self.record(path, "added", new, content, why)
+        return True
+
+    def sync(self, paths, why):
+        """Record pending changes. Returns (number of changes, all ok)."""
+        count, ok = 0, True
+        with self.lock():
+            meta = self.load_meta()
+            for path in paths if paths is not None else sorted(meta):
+                if path not in meta:
+                    raise Error(f"not registered: {path}")
+                old = meta[path]
+                try:
+                    action, new, content = self.pending(path, old)
+                except (OSError, Error) as e:
+                    warn(f"skipped: {e}")
+                    ok = False
+                    continue
+                if action is None:
+                    continue
+                if (new is not None and is_private(new)
+                        and "mode" in old and not is_private(old)):
+                    warn(f"{path} is no longer world-readable, but its content "
+                         "is still recorded (see 'journal forget')")
+                self.record(path, action, new, content, why)
+                count += 1
+        return count, ok
+
+
+def confirm_private(path, meta):
+    warn(f"{path} is not world-readable (mode {meta['mode']}). It may contain "
+         "secrets, which would stay in the git history for good.")
+    if not sys.stdin.isatty():
+        warn("use --force to record it anyway")
+        return False
+    try:
+        return input("Record it anyway? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def print_entry(e):
+    time = e["time"][:16].replace("T", " ")
+    if e["type"] == "file":
+        what = f"{e['action']} {e['path']}"
+    else:
+        code = e.get("exit")
+        what = "$ " + e["command"].replace("\n", "\n      ")
+        if code is None:
+            what += "  [exit status unknown]"
+        elif code != 0:
+            what += f"  [exit {code}]"
+    print(f"#{e['id']}  {time}  {e['user']}  {what}")
+    if e.get("why"):
+        print("      why: " + e["why"].replace("\n", "\n           "))
+
+
+def find_editor():
+    for var in ("VISUAL", "EDITOR"):
+        if os.environ.get(var):
+            return shlex.split(os.environ[var])
+    for name in ("editor", "vi", "nano"):
+        if shutil.which(name):
+            return [name]
+    raise Error("no editor found (set $EDITOR)")
+
+
+def run_child(argv):
+    """Run a command in the foreground and return its shell-style exit code."""
+    try:
+        proc = subprocess.Popen(argv, umask=USER_UMASK)
+    except FileNotFoundError:
+        warn(f"command not found: {argv[0]}")
+        return 127
+    except OSError as e:
+        warn(f"cannot run {argv[0]}: {e.strerror}")
+        return 126
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:
+            pass  # the child got the signal too; wait for its reaction
+    return code if code >= 0 else 128 - code
+
+
+# -- subcommands -----------------------------------------------------------
+
+def cmd_init(j, args):
+    j.init()
+    print(f"initialized {j.root}")
+
+
+def cmd_add(j, args):
+    ok = True
+    for path in map(normalize, args.path):
+        j.check_path(path)
+        ok = j.register(path, args.why, args.force) and ok
+    return 0 if ok else 1
+
+
+def cmd_edit(j, args):
+    path = normalize(args.path)
+    j.check_path(path)
+    known = path in j.load_meta()
+    before = file_meta(path)
+    force = args.force
+    if known:
+        # Keep earlier changes apart from the ones made now.
+        j.sync([path], None)
+    elif before is not None and is_private(before) and not force:
+        if not confirm_private(path, before):
+            return 1
+        force = True
+    code = run_child(find_editor() + [path])
+    if code != 0:
+        warn(f"the editor exited with status {code}")
+    if known:
+        count, ok = j.sync([path], args.why)
+        if ok and not count:
+            print("no changes")
+        return 0 if ok and code == 0 else 1
+    if file_meta(path) is None:
+        print("no file was created")
+        return 1
+    ok = j.register(path, args.why, force)
+    return 0 if ok and code == 0 else 1
+
+
+def cmd_sync(j, args):
+    paths = [normalize(p) for p in args.path] or None
+    count, ok = j.sync(paths, args.why)
+    if ok and not count:
+        print("no changes")
+    return 0 if ok else 1
+
+
+def cmd_forget(j, args):
+    path = normalize(args.path)
+    with j.lock():
+        meta = j.load_meta()
+        if path not in meta:
+            raise Error(f"not registered: {path}")
+        del meta[path]
+        j.store(path, None, None)
+        j.save_meta(meta)
+        entry = j.append("file", args.why, action="forgotten", path=path)
+        j.commit(f"#{entry['id']} forgotten {path}")
+    print_entry(entry)
+    print("earlier versions remain in the git history")
+
+
+def cmd_list(j, args):
+    ok = True
+    for path, old in sorted(j.load_meta().items()):
+        try:
+            action = j.pending(path, old)[0]
+        except (OSError, Error) as e:
+            warn(str(e))
+            action, ok = "error", False
+        if action is None:
+            action = "missing" if old.get("missing") else "ok"
+        print(f"{action:9} {path}")
+    return 0 if ok else 1
+
+
+def cmd_run(j, args):
+    if (args.shell is None) == (not args.command):
+        raise Error("usage: journal run [-m WHY] -- COMMAND [ARG...]  "
+                    "or  journal run [-m WHY] -c 'SHELL COMMAND'")
+    if args.shell is not None:
+        argv, text = ["/bin/sh", "-c", args.shell], args.shell
+    else:
+        argv, text = args.command, shlex.join(args.command)
+    # Written beforehand, so that the entry survives e.g. a reboot. The lock is
+    # not held while the command runs, because it may take long or call journal.
+    with j.lock():
+        entry = j.append("command", args.why, command=text,
+                         cwd=current_dir(), exit=None)
+    code = run_child(argv)
+    with j.lock():
+        entry = j.update(entry["id"], exit=code)
+        j.commit(f"#{entry['id']} $ {text.splitlines()[0]}")
+    warn(f"recorded as #{entry['id']}")
+    return code
+
+
+def cmd_last(j, args):
+    if args.cmd is None:
+        raise Error("'journal last' needs the shell integration; add this to your "
+                    "~/.bashrc or ~/.zshrc:\n  eval \"$(journal shell-init)\"")
+    text = args.cmd.strip()
+    if not text:
+        raise Error("no previous command found")
+    with j.lock():
+        entry = j.append("command", args.why, command=text,
+                         cwd=current_dir(), exit=args.exit)
+        j.commit(f"#{entry['id']} $ {text.splitlines()[0]}")
+    print_entry(entry)
+
+
+def cmd_why(j, args):
+    with j.lock():
+        entry = j.update(args.id, why=args.text)
+        j.commit(f"Explain #{args.id}")
+    print_entry(entry)
+
+
+def cmd_open(j, args):
+    for entry in j.load_entries():
+        if not entry.get("why"):
+            print_entry(entry)
+
+
+def cmd_log(j, args):
+    entries = j.load_entries()
+    if args.number is not None:
+        entries = entries[-args.number:] if args.number > 0 else []
+    for entry in entries:
+        print_entry(entry)
+
+
+def cmd_shell_init(j, args):
+    print(SHELL_INIT)
+
+
+# -- command line ----------------------------------------------------------
+
+def split_run_args(rest):
+    """Split the arguments of 'run' into own options and the command."""
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        if rest[i] == "--":
+            return rest[:i], rest[i + 1:]
+        i += 2 if rest[i] in ("-m", "--why", "-c") else 1
+    return rest[:i], rest[i:]
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="journal", description="Journal of file changes and commands on a host.")
+    parser.add_argument("--dir", default=os.environ.get("HOSTJOURNAL_DIR", DEFAULT_DIR),
+                        help=f"journal directory (default: $HOSTJOURNAL_DIR or {DEFAULT_DIR})")
+    sub = parser.add_subparsers(dest="subcommand", required=True, metavar="COMMAND")
+
+    def add(name, func, text, why=False, force=False):
+        p = sub.add_parser(name, help=text, description=text)
+        p.set_defaults(func=func)
+        if why:
+            p.add_argument("-m", "--why", metavar="WHY", help="reason for the change")
+        if force:
+            p.add_argument("--force", action="store_true",
+                           help="record files that are not world-readable without asking")
+        return p
+
+    add("init", cmd_init, "create the journal")
+    p = add("add", cmd_add, "register files", why=True, force=True)
+    p.add_argument("path", nargs="+")
+    p = add("edit", cmd_edit, "edit a file and record the change (registers it "
+            "if needed)", why=True, force=True)
+    p.add_argument("path")
+    p = add("sync", cmd_sync, "record changes of registered files", why=True)
+    p.add_argument("path", nargs="*", help="default: all registered files")
+    p = add("forget", cmd_forget, "stop tracking a file", why=True)
+    p.add_argument("path")
+    add("list", cmd_list, "list registered files and their state")
+    p = add("run", cmd_run, "run a command and record it", why=True)
+    p.add_argument("-c", dest="shell", metavar="CMD", help="run CMD with /bin/sh")
+    p.usage = "journal run [-m WHY] (-c CMD | [--] COMMAND [ARG...])"
+    p = add("last", cmd_last, "record the previous command of this shell", why=True)
+    p.add_argument("--cmd", help=argparse.SUPPRESS)
+    p.add_argument("--exit", type=int, help=argparse.SUPPRESS)
+    p = add("why", cmd_why, "set the reason of an entry")
+    p.add_argument("id", type=lambda s: int(s.lstrip("#")), metavar="ID")
+    p.add_argument("text")
+    add("open", cmd_open, "show entries without a reason")
+    p = add("log", cmd_log, "show the journal")
+    p.add_argument("-n", dest="number", type=int, help="only the last N entries")
+    p = add("git", None, "run git in the journal repository")
+    p.usage = "journal git ARG..."
+    add("shell-init", cmd_shell_init, "print the shell function needed by 'journal last'")
+    return parser
+
+
+def parse(argv):
+    """Parse the command line; 'run' and 'git' pass on foreign arguments."""
+    parser = build_parser()
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] == "--dir" else 1
+    name, rest = (argv[i], argv[i + 1:]) if i < len(argv) else (None, [])
+    foreign = []
+    if name == "run":
+        own, foreign = split_run_args(rest)
+        argv = argv[:i + 1] + own
+    elif name == "git" and rest not in (["-h"], ["--help"]):
+        argv, foreign = argv[:i + 1], rest
+    args = parser.parse_args(argv)
+    args.command = foreign
+    return args
+
+
+def main():
+    global USER_UMASK
+    args = parse(sys.argv[1:])
+    USER_UMASK = os.umask(0o077)
+    journal = Journal(args.dir)
+    try:
+        if args.subcommand not in ("init", "shell-init"):
+            journal.check()
+        if args.subcommand == "git":
+            return journal.git(*args.command).returncode
+        return args.func(journal, args) or 0
+    except Error as e:
+        warn(str(e))
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except OSError as e:
+        warn(str(e))
+    except KeyboardInterrupt:
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
