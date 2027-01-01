@@ -42,7 +42,7 @@ journal git log -p                       # any git command in the repository
 ```
 
 `add`, `edit`, `sync`, `forget`, `run` and `last` also take the reason directly
-with `-m "..."`.
+with `-m "..."`, and a project with `-p NAME`.
 
 Notes:
 
@@ -51,6 +51,30 @@ Notes:
 - Directories cannot be registered. To register all files in one:
   `find /etc/nginx -type f -exec journal add {} +`
 - For a symlink, only the link itself is tracked, not its target.
+
+## Projects
+
+Entries can be assigned to a project, such as `network` or `docker`:
+
+```bash
+journal edit -p network /etc/hosts       # for a single entry
+export JOURNAL_PROJECT=docker            # for everything from now on
+journal run -p - -- uptime               # no project, despite the variable
+
+journal project network 42 45-48         # assign or reassign entries
+journal project - 42                     # remove the assignment
+journal project                          # list projects with number of entries
+journal log -p network                   # also: journal open -p network
+```
+
+`sudo` normally drops environment variables. To let it pass this one on, run
+`sudo visudo -f /etc/sudoers.d/hostjournal` and add:
+
+```
+Defaults env_keep += "JOURNAL_PROJECT"
+```
+
+`journal last` passes the project on without this setting.
 
 ## Copying the journal to another machine
 

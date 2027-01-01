@@ -15,6 +15,7 @@ class JournalTest(unittest.TestCase):
         self.root = os.path.join(self.tmp, "journal")
         self.env = dict(os.environ, HOSTJOURNAL_DIR=self.root)
         self.env.pop("VISUAL", None)
+        self.env.pop("JOURNAL_PROJECT", None)
         self.journal("init")
 
     def journal(self, *args, code=0, **env):
@@ -132,6 +133,48 @@ class JournalTest(unittest.TestCase):
         self.assertIn("reason", self.journal("log"))
         self.journal("why", "9", "reason", code=1)
 
+    def projects(self):
+        return [e["project"] for e in self.entries()]
+
+    def test_project(self):
+        self.journal("run", "-p", "net", "--", "true")
+        self.journal("run", "true", JOURNAL_PROJECT="docker")
+        self.journal("run", "-p", "net", "true", JOURNAL_PROJECT="docker")
+        self.journal("run", "-p", "-", "true", JOURNAL_PROJECT="docker")
+        self.journal("add", self.write("a", ""), JOURNAL_PROJECT="docker")
+        self.journal("run", "true", JOURNAL_PROJECT="")
+        self.assertEqual(self.projects(),
+                         ["net", "docker", "net", None, "docker", None])
+        self.assertEqual(self.journal("log", "-p", "net").count("[net]"), 2)
+        self.assertEqual(self.journal("log", "-p", "-").count("$ true"), 2)
+        self.assertEqual(self.journal("open", "-p", "docker").count("#"), 2)
+        self.journal("run", "-p", "a b", "true", code=1)
+        self.assertEqual(len(self.entries()), 6)
+
+    def test_reassign_project(self):
+        for _ in range(5):
+            self.journal("run", "-p", "x", "true")
+        self.journal("project", "net", "1", "#3-4")
+        self.journal("project", "-", "5")
+        self.assertEqual(self.projects(), ["net", "x", "net", "net", None])
+        for bad in (["y", "1", "9"], ["y"], ["y", "4-3"], ["1", "y"], ["1", "2"]):
+            self.journal("project", *bad, code=1)
+        self.assertEqual(self.projects(), ["net", "x", "net", "net", None])
+        self.assertEqual(self.journal("project").split(),
+                         ["1", "-", "3", "net", "1", "x"])
+        self.assert_clean()
+
+    def test_entries_without_project_field(self):
+        self.journal("run", "true")
+        path = os.path.join(self.root, "journal.jsonl")
+        entry = self.entries()[0]
+        del entry["project"]
+        with open(path, "w") as f:
+            f.write(json.dumps(entry) + "\n")
+        self.assertIn("#1", self.journal("log", "-p", "-"))
+        self.journal("project", "net", "1")
+        self.assertEqual(self.projects(), ["net"])
+
     def test_forget(self):
         path = self.write("a", "x")
         self.journal("add", path)
@@ -144,13 +187,14 @@ class JournalTest(unittest.TestCase):
         self.assertIn("shell-init", self.journal("last", code=1))
         env = dict(self.env, PATH=os.path.dirname(JOURNAL) + ":" + os.environ["PATH"],
                    HISTFILE="/dev/null")
-        script = 'eval "$(journal shell-init)"\n(echo "a  b"; exit 4)\njournal last -m why\n'
+        script = 'eval "$(journal shell-init)"\nexport JOURNAL_PROJECT=net\n(echo "a  b"; exit 4)\njournal last -m why\n'
         subprocess.run(["bash", "--norc", "-i"], input=script, env=env, text=True,
                        capture_output=True, cwd=self.tmp)
         e = self.entries()
         self.assertEqual(len(e), 1)
-        self.assertEqual((e[0]["command"], e[0]["exit"], e[0]["why"]),
-                         ('(echo "a  b"; exit 4)', 4, "why"))
+        self.assertEqual((e[0]["command"], e[0]["exit"], e[0]["why"],
+                          e[0]["project"]),
+                         ('(echo "a  b"; exit 4)', 4, "why", "net"))
 
     def test_parallel(self):
         procs = [subprocess.Popen([JOURNAL, "run", "true"], env=self.env,
