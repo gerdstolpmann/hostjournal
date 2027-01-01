@@ -151,6 +151,26 @@ class JournalTest(unittest.TestCase):
         self.journal("run", "-p", "a b", "true", code=1)
         self.assertEqual(len(self.entries()), 6)
 
+    def test_file_keeps_project(self):
+        a, b = self.write("a", "0"), self.write("b", "0")
+        self.journal("add", "-p", "net", a)
+        self.journal("add", b)
+        self.write("a", "1")
+        self.write("b", "1")
+        self.journal("sync")
+        self.assertEqual(self.projects(), ["net", None, "net", None])
+        self.journal("project", "web", "3")
+        self.write("a", "2")
+        self.journal("sync")
+        self.write("a", "3")
+        self.journal("sync", JOURNAL_PROJECT="docker")
+        self.write("a", "4")
+        self.journal("sync", "-p", "-")
+        self.write("a", "5")
+        self.journal("sync")
+        self.journal("run", "true")
+        self.assertEqual(self.projects()[4:], ["web", "docker", None, None, None])
+
     def test_reassign_project(self):
         for _ in range(5):
             self.journal("run", "-p", "x", "true")

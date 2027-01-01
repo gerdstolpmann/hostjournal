@@ -67,6 +67,10 @@ journal project                          # list projects with number of entries
 journal log -p network                   # also: journal open -p network
 ```
 
+If neither `-p` nor `JOURNAL_PROJECT` is given, a file keeps the project of its
+latest entry. This also applies to a `journal sync` started by cron. Commands get
+no project in this case.
+
 `sudo` normally drops environment variables. To let it pass this one on, run
 `sudo visudo -f /etc/sudoers.d/hostjournal` and add:
 
